@@ -1,0 +1,131 @@
+# Rheem electric tank water heater -> M5Stack AtomS3 Lite + ATOMIC RS485
+# Base on the heater's RJ11 diagnostics port, running esphome-econet.
+#
+# No Home Assistant in this stack: every entity is POSTed to
+# sensors-backend-fastapi (POST /v1/waterheaters/<name>/log) once a minute,
+# and shown on the local web_server page.
+#
+#   esphome run waterheater.yaml     (first time over USB-C, then OTA)
+
+substitutions:
+  name: rheem-water-heater
+  friendly_name: Rheem Water Heater
+  # The RS485 Base routes these AtomS3 pins; esphome-econet's own defaults
+  # (GPIO19/GPIO22) are for the older Atom Lite.
+  tx_pin: GPIO6
+  rx_pin: GPIO5
+  api_url: http://10.0.0.13/v1
+  post_interval: 60s
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+packages:
+  econet:
+    url: https://github.com/esphome-econet/esphome-econet
+    ref: main
+    files: [econet_electric_tank_water_heater.yaml]
+    refresh: 1d
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# esphome-econet's base enables the native API (for Home Assistant). With no
+# API client ever connecting, ESPHome would reboot the device every 15 min
+# by default -- disable that.
+api:
+  reboot_timeout: 0s
+
+# Local status page: http://rheem-water-heater.local
+web_server:
+  port: 80
+  version: 3
+
+# The package's MCU-connected binary sensor has no id; give it one so the
+# push below can read it.
+econet:
+  mcu_connected_binary_sensor:
+    id: mcu_connected
+
+# Push every entity to sensors-backend-fastapi once a minute. The backend
+# dedups unchanged readings and rounds float noise, so posting on a fixed
+# interval is cheap. Keys must match WaterHeaterLogRequest; a value not
+# known yet is left out and lands as null.
+http_request:
+  timeout: 10s
+
+interval:
+  - interval: ${post_interval}
+    then:
+      - if:
+          condition:
+            lambda: return id(econet_climate).has_reported_state();
+          then:
+            - http_request.post:
+                url: ${api_url}/waterheaters/${name}/log
+                request_headers:
+                  Content-Type: application/json
+                json: |-
+                  auto num = [&](const char *key, sensor::Sensor *s) {
+                    if (s->has_state() && !std::isnan(s->state)) root[key] = s->state;
+                  };
+                  auto txt = [&](const char *key, text_sensor::TextSensor *s) {
+                    if (s->has_state() && !s->state.empty()) root[key] = s->state;
+                  };
+                  root["name"] = "${friendly_name}";
+                  txt("model_number", id(model_number));
+                  txt("serial_number", id(serial_number));
+                  txt("sw_version", id(sw_version));
+
+                  num("upper_tank_temp_f", id(upper_tank_temp));
+                  num("lower_tank_temp_f", id(lower_tank_temp));
+                  auto *wh = id(econet_climate);
+                  if (!std::isnan(wh->target_temperature)) root["setpoint_f"] = wh->target_temperature;
+                  num("power_w", id(power));
+                  num("upper_element_runtime_h", id(hours_upper_heater));
+                  num("lower_element_runtime_h", id(hours_lower_heater));
+                  if (id(hot_water).has_state() && !std::isnan(id(hot_water).state))
+                    root["hot_water_pct"] = (int) roundf(id(hot_water).state);
+
+                  root["enabled"] = wh->mode != climate::CLIMATE_MODE_OFF;
+                  if (wh->has_custom_preset()) root["preset"] = wh->get_custom_preset().str();
+                  switch (wh->action) {
+                    case climate::CLIMATE_ACTION_OFF: root["action"] = "OFF"; break;
+                    case climate::CLIMATE_ACTION_IDLE: root["action"] = "IDLE"; break;
+                    case climate::CLIMATE_ACTION_HEATING: root["action"] = "HEATING"; break;
+                    default: break;
+                  }
+                  txt("heating_element_state", id(heating_element));
+                  txt("mode", id(mode));
+                  if (id(vaca_net).has_state()) root["vacation"] = std::string(id(vaca_net).current_option());
+
+                  if (id(alarm_count).has_state() && !std::isnan(id(alarm_count).state))
+                    root["active_alerts"] = (int) id(alarm_count).state;
+                  txt("alarm_1", id(alarm_1));
+                  txt("alarm_2", id(alarm_2));
+                  txt("alarm_3", id(alarm_3));
+                  txt("alarm_4", id(alarm_4));
+                  txt("alarm_history_1", id(alarm_history_1));
+                  txt("alarm_history_2", id(alarm_history_2));
+
+                  if (id(mcu_connected).has_state()) root["mcu_connected"] = id(mcu_connected).state;
+                  root["beep_on_alarm"] = id(alarm_beep).state;
+                  root["screen_lock"] = id(screen_lock).state;
+                  root["display_celsius"] = id(display_unit).state;
+
+                  if (id(wifi_signal_sensor).has_state() && !std::isnan(id(wifi_signal_sensor).state))
+                    root["wifi_rssi_dbm"] = (int) id(wifi_signal_sensor).state;
+                on_response:
+                  then:
+                    - logger.log:
+                        format: "Posted to sensors-api: HTTP %d"
+                        args: [response->status_code]
+                on_error:
+                  then:
+                    - logger.log:
+                        format: "Post to sensors-api failed"
+                        level: WARN
