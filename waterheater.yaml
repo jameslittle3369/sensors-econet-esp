@@ -51,6 +51,13 @@ econet:
   mcu_connected_binary_sensor:
     id: mcu_connected
 
+# This heater (conventional electric tank) answers POWRWATT and HOTWATER as
+# unsupported, so stop polling them. Their water_heater_logs columns
+# (power_w, hot_water_pct) stay null.
+sensor:
+  - id: !remove power
+  - id: !remove hot_water
+
 # Push every entity to sensors-backend-fastapi once a minute. The backend
 # dedups unchanged readings and rounds float noise, so posting on a fixed
 # interval is cheap. Keys must match WaterHeaterLogRequest; a value not
@@ -84,12 +91,11 @@ interval:
                   num("upper_tank_temp_f", id(upper_tank_temp));
                   num("lower_tank_temp_f", id(lower_tank_temp));
                   auto *wh = id(econet_climate);
-                  if (!std::isnan(wh->target_temperature)) root["setpoint_f"] = wh->target_temperature;
-                  num("power_w", id(power));
+                  // ESPHome climate entities hold temperatures in °C internally.
+                  if (!std::isnan(wh->target_temperature))
+                    root["setpoint_f"] = wh->target_temperature * 9.0f / 5.0f + 32.0f;
                   num("upper_element_runtime_h", id(hours_upper_heater));
                   num("lower_element_runtime_h", id(hours_lower_heater));
-                  if (id(hot_water).has_state() && !std::isnan(id(hot_water).state))
-                    root["hot_water_pct"] = (int) roundf(id(hot_water).state);
 
                   root["enabled"] = wh->mode != climate::CLIMATE_MODE_OFF;
                   if (wh->has_custom_preset()) root["preset"] = wh->get_custom_preset().str();
